@@ -28,10 +28,29 @@ object CarIdleGuard {
 
     private const val REQUEST_CODE = 4101
     private data class Departure(val address: String, val disconnectedAt: Long)
+    private data class SelfProfileDisconnect(
+        val address: String,
+        val at: Long,
+        val aclDisconnectedAt: Long = 0L,
+    )
     private val handler by lazy { Handler(Looper.getMainLooper()) }
     private var departure: Departure? = null
+    @Volatile
+    private var selfProfileDisconnect: SelfProfileDisconnect? = null
     private var scheduledCheck: Runnable? = null
     private var shutdownGeneration = 0
+
+    /** 记录本应用主动释放普通蓝牙（HFP/A2DP），短窗内忽略该车机的 ACL 断开以免误触离车。 */
+    fun noteSelfProfileDisconnect(address: String) {
+        selfProfileDisconnect = SelfProfileDisconnect(address, SystemClock.elapsedRealtime())
+    }
+
+    /** 返回最近一次本应用主动释放普通蓝牙后观测到 ACL 断开的 elapsedRealtime；尚未观测到则为 null。 */
+    fun selfProfileAclDisconnectedAt(address: String): Long? {
+        val selfDrop = selfProfileDisconnect ?: return null
+        if (!address.equals(selfDrop.address, ignoreCase = true)) return null
+        return selfDrop.aclDisconnectedAt.takeIf { it > 0L }
+    }
 
     /** 只在本应用进程运行时监控车机链路，用于离车清理。 */
     fun registerBluetoothMonitor(context: Context) {
@@ -51,6 +70,9 @@ object CarIdleGuard {
                     }.getOrNull() ?: return
                     when (intent.action) {
                         BluetoothDevice.ACTION_ACL_CONNECTED -> {
+                            if (address.equals(selfProfileDisconnect?.address, ignoreCase = true)) {
+                                selfProfileDisconnect = null
+                            }
                             if (address.equals(departure?.address, ignoreCase = true)) cancel(context)
                         }
                         BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
@@ -67,9 +89,24 @@ object CarIdleGuard {
     }
 
     private fun onCarDisconnected(context: Context, address: String) {
+        val now = SystemClock.elapsedRealtime()
+        val selfDrop = selfProfileDisconnect
+        if (selfDrop != null &&
+            CarIdlePolicy.shouldIgnoreSelfProfileDisconnect(
+                disconnectedAddress = address,
+                selfDisconnectedAddress = selfDrop.address,
+                selfDisconnectAtMillis = selfDrop.at,
+                nowMillis = now,
+            )
+        ) {
+            if (selfDrop.aclDisconnectedAt == 0L) {
+                selfProfileDisconnect = selfDrop.copy(aclDisconnectedAt = now)
+            }
+            DebugFileLog.append(context, "IDLE: 忽略本应用主动释放普通蓝牙引起的链路断开（不触发离车计时）")
+            return
+        }
         if (address.equals(departure?.address, ignoreCase = true)) return
         DebugFileLog.append(context, "IDLE: 车机蓝牙链路断开，开始 30 秒计时")
-        val now = SystemClock.elapsedRealtime()
         departure = Departure(address, now)
         schedule(context.applicationContext, now + CarIdlePolicy.IDLE_TIMEOUT_MILLIS)
     }
@@ -106,6 +143,7 @@ object CarIdleGuard {
     /** 车机回连（或用户主动给了新指令）时撤掉计时。 */
     fun cancel(context: Context) {
         departure = null
+        selfProfileDisconnect = null
         shutdownGeneration++
         cancelScheduledChecks(context)
     }

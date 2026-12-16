@@ -1596,7 +1596,13 @@ object SessionController {
                 pendingDisconnect = null
             }
             if (finalAction != DisconnectAction.CAR_DEPARTED && activeClient != null && !keepChannel) {
-                BtSessionGate.noteManualStop(peer)
+                val cooldown =
+                    if (finalAction == DisconnectAction.RECONNECT_CAR) {
+                        BtSessionGate.RECONNECT_CAR_COOLDOWN_MILLIS
+                    } else {
+                        BtSessionGate.REACTIVATE_COOLDOWN_MILLIS
+                    }
+                BtSessionGate.noteManualStop(peer, cooldown)
             }
             if (finalAction == DisconnectAction.RECONNECT_CAR) startConnection(context)
         }

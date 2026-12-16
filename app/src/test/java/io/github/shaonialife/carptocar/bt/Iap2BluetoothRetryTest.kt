@@ -101,6 +101,107 @@ class Iap2BluetoothRetryTest {
         assertEquals(listOf("connect"), car.events)
     }
 
+    @Test
+    fun failedDialAfterProfileTeardownTriggersReconnectFallback() {
+        val car = ConnectionAttempts(null, null)
+
+        assertNull(car.connect(retryBeforeDisconnect = false))
+        assertEquals(listOf("connect", "disconnect profiles", "connect", "reconnect profiles"), car.events)
+    }
+
+    @Test
+    fun failedDialWithoutDroppedProfilesSkipsReconnectFallback() {
+        val car = ConnectionAttempts(null, null)
+
+        assertNull(car.connect(retryBeforeDisconnect = false, profilesConnected = false))
+        assertEquals(listOf("connect", "disconnect profiles", "connect"), car.events)
+    }
+
+    @Test
+    fun inboundConnectionDuringPostDisconnectDialSkipsReconnectFallback() {
+        val car = ConnectionAttempts(null, null)
+
+        assertNull(car.connect(retryBeforeDisconnect = false, carReturnsAfterSecondDial = true))
+        assertEquals(listOf("connect", "disconnect profiles", "connect"), car.events)
+    }
+
+    @Test
+    fun reconnectWindowWaitsForAclDropAndSettleBeforeReconnecting() {
+        var now = 1_000L
+        val aclDropAt = 5_000L
+
+        val ready =
+            awaitProfileReconnectWindow(
+                maxDeadlineMillis = 11_000L,
+                aclSettleMillis = 2_000L,
+                pollMillis = 250L,
+                nowMillis = { now },
+                aclDisconnectedAtMillis = { if (now >= aclDropAt) aclDropAt else null },
+                sleep = { now += it },
+                canAttempt = { true },
+            )
+
+        assertTrue(ready)
+        assertEquals(7_000L, now)
+    }
+
+    @Test
+    fun reconnectWindowDoesNotReconnectEarlyWhenAclDropsLate() {
+        var now = 1_000L
+        val aclDropAt = 10_000L
+
+        val ready =
+            awaitProfileReconnectWindow(
+                maxDeadlineMillis = 11_000L,
+                aclSettleMillis = 2_000L,
+                pollMillis = 250L,
+                nowMillis = { now },
+                aclDisconnectedAtMillis = { if (now >= aclDropAt) aclDropAt else null },
+                sleep = { now += it },
+                canAttempt = { true },
+            )
+
+        assertTrue(ready)
+        assertEquals(11_000L, now)
+    }
+
+    @Test
+    fun reconnectWindowStopsImmediatelyWhenCarConnectsInbound() {
+        var now = 1_000L
+
+        val ready =
+            awaitProfileReconnectWindow(
+                maxDeadlineMillis = 11_000L,
+                aclSettleMillis = 2_000L,
+                pollMillis = 250L,
+                nowMillis = { now },
+                aclDisconnectedAtMillis = { null },
+                sleep = { now += it },
+                canAttempt = { now < 4_000L },
+            )
+
+        assertFalse(ready)
+        assertEquals(4_000L, now)
+    }
+
+    @Test
+    fun reconnectCarCooldownIsOneSecondWhileManualStopRemainsFiveSeconds() {
+        assertEquals(1_000L, BtSessionGate.RECONNECT_CAR_COOLDOWN_MILLIS)
+        assertEquals(5_000L, BtSessionGate.REACTIVATE_COOLDOWN_MILLIS)
+        assertEquals(
+            600L,
+            BtSessionGate.remainingCooldownMillis(10_000L, BtSessionGate.RECONNECT_CAR_COOLDOWN_MILLIS, 10_400L),
+        )
+        assertEquals(
+            0L,
+            BtSessionGate.remainingCooldownMillis(10_000L, BtSessionGate.RECONNECT_CAR_COOLDOWN_MILLIS, 11_000L),
+        )
+        assertEquals(
+            4_000L,
+            BtSessionGate.remainingCooldownMillis(10_000L, BtSessionGate.REACTIVATE_COOLDOWN_MILLIS, 11_000L),
+        )
+    }
+
     private class ConnectionAttempts(vararg results: String?) {
         private val results = results.iterator()
         val events = mutableListOf<String>()
@@ -110,6 +211,7 @@ class Iap2BluetoothRetryTest {
             retryBeforeDisconnect: Boolean = true,
             profilesConnected: Boolean = true,
             carReturnsAfterFirstDial: Boolean = false,
+            carReturnsAfterSecondDial: Boolean = false,
             carReturnsDuringWait: Boolean = false,
             cancelAfterAttempts: Int = Int.MAX_VALUE,
         ): String? {
@@ -123,6 +225,7 @@ class Iap2BluetoothRetryTest {
                     events += "connect"
                     attempts++
                     if (attempts == 1 && carReturnsAfterFirstDial) inboundConnected = true
+                    if (attempts == 2 && carReturnsAfterSecondDial) inboundConnected = true
                     results.next()
                 },
                 waitForCar = {
@@ -132,6 +235,9 @@ class Iap2BluetoothRetryTest {
                 disconnectProfiles = {
                     events += "disconnect profiles"
                     profilesConnected
+                },
+                onDisconnectedConnectFailed = {
+                    events += "reconnect profiles"
                 },
             )
         }

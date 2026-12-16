@@ -88,6 +88,12 @@ class Iap2BluetoothClient(
         /** 从首次直连开始给车机留出回连窗口。AUDI 4930 曾在约 4 秒时主动连入。 */
         private const val CAR_RECONNECT_WINDOW_MILLIS = 6_000L
 
+        /** 主动断开普通蓝牙后，等待底层 ACL 彻底断开的最长上限；超时仍未回连则尝试把普通蓝牙连回来。 */
+        private const val PROFILE_RECONNECT_MAX_WAIT_MILLIS = 10_000L
+
+        /** 观测到 ACL 断开后额外留给车机栈清理状态的静默时间。 */
+        private const val PROFILE_RECONNECT_ACL_SETTLE_MILLIS = 2_000L
+
         /** 目标连不上多少轮后放开限制（16s/轮 → 约 32s 后回退，避免一个死目标堵死整轮）。 */
         private const val TARGET_FALLBACK_ROUNDS = 2
 
@@ -458,6 +464,7 @@ class Iap2BluetoothClient(
                             recoveryPeers != null && recoveryPeers == BtSessionGate.linkRecoveryTarget())
                 }
                 val reconnectDeadline = SystemClock.uptimeMillis() + CAR_RECONNECT_WINDOW_MILLIS
+                var droppedProfiles: List<String> = emptyList()
                 val socket = connectWithProfileFallback(
                     allowProfileFallback = allowProfileFallback,
                     retryBeforeDisconnect = retryBeforeDisconnect,
@@ -474,7 +481,11 @@ class Iap2BluetoothClient(
                         }
                     },
                     disconnectProfiles = {
-                        disconnectProfilesForRetry(device, name, retryBeforeDisconnect, canAttempt)
+                        droppedProfiles = disconnectProfilesForRetry(device, name, retryBeforeDisconnect, canAttempt)
+                        droppedProfiles.isNotEmpty()
+                    },
+                    onDisconnectedConnectFailed = {
+                        reconnectDroppedProfilesIfNeeded(device, name, droppedProfiles, canAttempt)
                     },
                 )
                 if (!canAttempt()) {
@@ -590,10 +601,16 @@ class Iap2BluetoothClient(
         name: String,
         retryBeforeDisconnect: Boolean,
         canAttempt: () -> Boolean,
-    ): Boolean {
+    ): List<String> {
         // 部分车机需要先释放通话和媒体蓝牙才会开放 iAP2，保留这条兼容路径。
-        val dropped = BtProfiles.disconnect(context, device, canAttempt)
-        if (dropped.isEmpty()) return false
+        val dropped =
+            BtProfiles.disconnect(
+                context = context,
+                device = device,
+                canDisconnect = canAttempt,
+                onDisconnecting = { CarIdleGuard.noteSelfProfileDisconnect(device.address) },
+            )
+        if (dropped.isEmpty()) return emptyList()
         val now = SystemClock.uptimeMillis()
         if (canAttempt() && now - lastProfileLogAt > PROFILE_LOG_THROTTLE_MILLIS) {
             lastProfileLogAt = now
@@ -604,7 +621,42 @@ class Iap2BluetoothClient(
                     if (left.isEmpty()) "" else "（仍有 ${left.joinToString("/")} 在线）",
             )
         }
-        return true
+        return dropped
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun reconnectDroppedProfilesIfNeeded(
+        device: BluetoothDevice,
+        name: String,
+        droppedProfiles: List<String>,
+        canAttempt: () -> Boolean,
+    ) {
+        if (droppedProfiles.isEmpty() || !canAttempt()) return
+        val startedAt = SystemClock.elapsedRealtime()
+        val ready =
+            awaitProfileReconnectWindow(
+                maxDeadlineMillis = startedAt + PROFILE_RECONNECT_MAX_WAIT_MILLIS,
+                aclSettleMillis = PROFILE_RECONNECT_ACL_SETTLE_MILLIS,
+                pollMillis = BACKOFF_POLL_MILLIS,
+                nowMillis = SystemClock::elapsedRealtime,
+                aclDisconnectedAtMillis = { CarIdleGuard.selfProfileAclDisconnectedAt(device.address) },
+                sleep = ::sleepQuietly,
+                canAttempt = canAttempt,
+            )
+        if (!ready || !canAttempt()) return
+        val waitedSeconds = ((SystemClock.elapsedRealtime() - startedAt) + 500L) / 1_000L
+        val result = BtProfiles.reconnect(context, device, droppedProfiles, canAttempt)
+        when {
+            result.skippedAlreadyConnected ->
+                log("BT-C: 「$name」普通蓝牙已自行回连——继续等待车机发起 CarPlay")
+            result.requested.isNotEmpty() ->
+                log(
+                    "BT-C: 「$name」断开后约 ${waitedSeconds} 秒未自动回连——" +
+                        "已主动请求重连 ${result.requested.joinToString("/")}，等待车机回连",
+                )
+            result.error != null ->
+                log("BT-C: 「$name」断开后未能自动重连普通蓝牙（${result.error}）——继续等待车机回连")
+        }
     }
 
     /**
@@ -858,7 +910,38 @@ internal fun awaitIap2DialWindow(
     return false
 }
 
-/** 首次直连失败后，可先保留普通蓝牙再拨一次，再释放配置文件重试。 */
+/**
+ * 等待普通蓝牙断开落稳后再决定是否补连：
+ * - 观测到 ACL 断开后，额外等待 [aclSettleMillis]（不超过 [maxDeadlineMillis]）即放行；
+ * - 一直未观测到 ACL 断开时，等满 [maxDeadlineMillis] 后放行；
+ * - 等待期间若车机已主动连入或用户取消（[canAttempt] 为 false），立刻返回 false。
+ */
+internal fun awaitProfileReconnectWindow(
+    maxDeadlineMillis: Long,
+    aclSettleMillis: Long,
+    pollMillis: Long,
+    nowMillis: () -> Long,
+    aclDisconnectedAtMillis: () -> Long?,
+    sleep: (Long) -> Unit,
+    canAttempt: () -> Boolean,
+): Boolean {
+    while (canAttempt()) {
+        val now = nowMillis()
+        val aclAt = aclDisconnectedAtMillis()
+        val targetDeadline =
+            if (aclAt != null) {
+                minOf(maxDeadlineMillis, aclAt + aclSettleMillis)
+            } else {
+                maxDeadlineMillis
+            }
+        val remaining = targetDeadline - now
+        if (remaining <= 0L) return true
+        sleep(minOf(remaining, pollMillis))
+    }
+    return false
+}
+
+/** 首次直连失败后，可先保留普通蓝牙再拨一次，再释放配置文件重试；若断开后仍未连上，可回调补连普通蓝牙。 */
 internal fun <Connection> connectWithProfileFallback(
     allowProfileFallback: Boolean,
     retryBeforeDisconnect: Boolean = true,
@@ -866,6 +949,7 @@ internal fun <Connection> connectWithProfileFallback(
     connect: () -> Connection?,
     waitForCar: () -> Unit,
     disconnectProfiles: () -> Boolean,
+    onDisconnectedConnectFailed: () -> Unit = {},
 ): Connection? {
     if (!canAttempt()) return null
     connect()?.let { return it }
@@ -879,7 +963,9 @@ internal fun <Connection> connectWithProfileFallback(
     val disconnected = disconnectProfiles()
     // 奥迪的首次失败即进入重试，即使没有已连接的配置文件需要断开。
     if (!canAttempt() || (retryBeforeDisconnect && !disconnected)) return null
-    return connect()
+    connect()?.let { return it }
+    if (disconnected && canAttempt()) onDisconnectedConnectFailed()
+    return null
 }
 
 /**
@@ -952,22 +1038,34 @@ object BtSessionGate {
      *
      * App 等待 [REACTIVATE_COOLDOWN_MILLIS] 后发起重连。车机释放旧会话所需的时间由固件决定。
      */
-    private data class ManualStop(val address: String?, val at: Long)
+    private data class ManualStop(val address: String?, val at: Long, val cooldownMillis: Long)
 
     @Volatile
     private var manualStop: ManualStop? = null
 
-    /** Delay before initiating a new connection after manual disconnection. */
-    private const val REACTIVATE_COOLDOWN_MILLIS = 5_000L
+    /** Delay before initiating a new connection after full manual disconnection. */
+    internal const val REACTIVATE_COOLDOWN_MILLIS = 5_000L
 
-    fun noteManualStop(address: String?) {
-        manualStop = ManualStop(address, android.os.SystemClock.uptimeMillis())
+    /** Delay before initiating a new connection after clicking "重连车机". */
+    internal const val RECONNECT_CAR_COOLDOWN_MILLIS = 1_000L
+
+    internal fun remainingCooldownMillis(
+        stoppedAtMillis: Long,
+        cooldownMillis: Long,
+        nowMillis: Long,
+    ): Long = (cooldownMillis - (nowMillis - stoppedAtMillis)).coerceAtLeast(0L)
+
+    fun noteManualStop(
+        address: String?,
+        cooldownMillis: Long = REACTIVATE_COOLDOWN_MILLIS,
+    ) {
+        manualStop = ManualStop(address, android.os.SystemClock.uptimeMillis(), cooldownMillis.coerceAtLeast(0L))
     }
 
     fun manualStopCooldownLeft(address: String?): Long {
         val stop = manualStop ?: return 0L
         if (stop.address != null && address != null && !stop.address.equals(address, ignoreCase = true)) return 0L
-        return (REACTIVATE_COOLDOWN_MILLIS - (android.os.SystemClock.uptimeMillis() - stop.at)).coerceAtLeast(0L)
+        return remainingCooldownMillis(stop.at, stop.cooldownMillis, android.os.SystemClock.uptimeMillis())
     }
 
     /** 记一次「控制链路掉线」，交给出站循环单独重连。 */

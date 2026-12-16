@@ -32,6 +32,13 @@ import java.util.concurrent.atomic.AtomicReference
 object BtProfiles {
     private const val TAG = "BT-PROFILE"
 
+    /** 主动重连普通蓝牙的结果（用于日志准确反馈是否被系统权限拦截）。 */
+    data class ReconnectResult(
+        val requested: List<String>,
+        val skippedAlreadyConnected: Boolean = false,
+        val error: String? = null,
+    )
+
     /** 关心的配置文件（按断开优先级排列）。 */
     private val profiles: List<Int> =
         listOf(
@@ -78,6 +85,7 @@ object BtProfiles {
         context: Context,
         device: BluetoothDevice,
         canDisconnect: () -> Boolean = { true },
+        onDisconnecting: () -> Unit = {},
     ): List<String> {
         val address =
             try {
@@ -87,6 +95,7 @@ object BtProfiles {
             }
         val before = connectedNames(context, address)
         if (before.isEmpty() || !canDisconnect()) return emptyList()
+        onDisconnecting()
         for (id in profiles) {
             if (profileName(id) !in before) continue
             val profile = proxy(context, id) ?: continue
@@ -107,6 +116,57 @@ object BtProfiles {
         context: Context,
         address: String,
     ): List<String> = connectedNames(context, address)
+
+    /**
+     * 尽力重连先前被 [disconnect] 释放的蓝牙配置文件。
+     *
+     * 若车机已自行回连则直接跳过；反射调用被系统权限拦截时不抛异常，返回失败原因供日志记录。
+     */
+    fun reconnect(
+        context: Context,
+        device: BluetoothDevice,
+        profileNames: List<String>,
+        canReconnect: () -> Boolean = { true },
+    ): ReconnectResult {
+        if (profileNames.isEmpty() || !canReconnect()) return ReconnectResult(emptyList())
+        val address =
+            try {
+                device.address
+            } catch (_: SecurityException) {
+                return ReconnectResult(emptyList(), error = "缺少 BLUETOOTH_CONNECT 权限")
+            }
+        if (connectedNames(context, address).isNotEmpty()) {
+            return ReconnectResult(emptyList(), skippedAlreadyConnected = true)
+        }
+        val requested = mutableListOf<String>()
+        var lastError: String? = null
+        for (id in profiles) {
+            val name = profileName(id)
+            if (name !in profileNames) continue
+            val profile = proxy(context, id) ?: continue
+            if (!canReconnect()) return ReconnectResult(requested)
+            val (ok, error) = connectProfile(profile, device)
+            if (ok) {
+                requested += name
+            } else if (error != null) {
+                lastError = error
+            }
+        }
+        if (requested.isEmpty() && canReconnect()) {
+            val (ok, error) = connectDevice(device)
+            if (ok) {
+                requested += "设备蓝牙"
+                lastError = null
+            } else if (error != null && lastError == null) {
+                lastError = error
+            }
+        }
+        return ReconnectResult(
+            requested = requested,
+            skippedAlreadyConnected = false,
+            error = if (requested.isEmpty()) lastError else null,
+        )
+    }
 
     private fun awaitDisconnected(
         context: Context,
@@ -189,4 +249,34 @@ object BtProfiles {
         } catch (_: Throwable) {
             false
         }
+
+    private fun connectProfile(
+        proxy: BluetoothProfile,
+        device: BluetoothDevice,
+    ): Pair<Boolean, String?> =
+        try {
+            val result =
+                proxy.javaClass
+                    .getMethod("connect", BluetoothDevice::class.java)
+                    .invoke(proxy, device)
+            val ok = result as? Boolean ?: (result == null)
+            ok to if (ok) null else "connect 返回 false"
+        } catch (error: Throwable) {
+            false to unwrapError(error)
+        }
+
+    private fun connectDevice(device: BluetoothDevice): Pair<Boolean, String?> =
+        try {
+            val result = BluetoothDevice::class.java.getMethod("connect").invoke(device)
+            val ok = result == 0 || result == true
+            ok to if (ok) null else "device.connect 返回 $result"
+        } catch (error: Throwable) {
+            false to unwrapError(error)
+        }
+
+    private fun unwrapError(error: Throwable): String {
+        val cause = (error as? java.lang.reflect.InvocationTargetException)?.targetException ?: error
+        val message = cause.message?.takeIf { it.isNotBlank() }
+        return if (message != null) "${cause.javaClass.simpleName}: $message" else cause.javaClass.simpleName
+    }
 }

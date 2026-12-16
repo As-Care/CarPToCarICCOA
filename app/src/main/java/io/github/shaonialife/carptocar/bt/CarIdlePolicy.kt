@@ -20,6 +20,20 @@ object CarIdlePolicy {
     /** 蓝牙断开后等这么久再收摊。 */
     const val IDLE_TIMEOUT_MILLIS = 30_000L
 
+    /** 本应用主动释放普通蓝牙后，忽略对应车机 ACL 断开的保护窗。 */
+    const val SELF_PROFILE_DISCONNECT_GRACE_MILLIS = 15_000L
+
+    internal fun shouldIgnoreSelfProfileDisconnect(
+        disconnectedAddress: String,
+        selfDisconnectedAddress: String?,
+        selfDisconnectAtMillis: Long,
+        nowMillis: Long,
+    ): Boolean =
+        selfDisconnectedAddress != null &&
+            disconnectedAddress.equals(selfDisconnectedAddress, ignoreCase = true) &&
+            nowMillis >= selfDisconnectAtMillis &&
+            nowMillis - selfDisconnectAtMillis <= SELF_PROFILE_DISCONNECT_GRACE_MILLIS
+
     internal fun shouldReconnectAfterAppLaunch(
         action: String?,
         categories: Set<String>?,

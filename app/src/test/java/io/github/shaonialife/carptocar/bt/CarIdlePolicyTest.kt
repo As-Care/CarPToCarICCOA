@@ -88,4 +88,32 @@ class CarIdlePolicyTest {
     fun `计时窗口是 30 秒`() {
         assertEquals(30_000L, CarIdlePolicy.IDLE_TIMEOUT_MILLIS)
     }
+
+    @Test
+    fun `主动释放普通蓝牙保护窗内忽略同车机断开`() {
+        assertTrue(
+            CarIdlePolicy.shouldIgnoreSelfProfileDisconnect(
+                disconnectedAddress = "02:00:00:00:00:01",
+                selfDisconnectedAddress = "02:00:00:00:00:01",
+                selfDisconnectAtMillis = 1_000L,
+                nowMillis = 1_000L + CarIdlePolicy.SELF_PROFILE_DISCONNECT_GRACE_MILLIS,
+            ),
+        )
+        assertFalse(
+            CarIdlePolicy.shouldIgnoreSelfProfileDisconnect(
+                disconnectedAddress = "02:00:00:00:00:01",
+                selfDisconnectedAddress = "02:00:00:00:00:01",
+                selfDisconnectAtMillis = 1_000L,
+                nowMillis = 1_000L + CarIdlePolicy.SELF_PROFILE_DISCONNECT_GRACE_MILLIS + 1L,
+            ),
+        )
+        assertFalse(
+            CarIdlePolicy.shouldIgnoreSelfProfileDisconnect(
+                disconnectedAddress = "02:00:00:00:00:02",
+                selfDisconnectedAddress = "02:00:00:00:00:01",
+                selfDisconnectAtMillis = 1_000L,
+                nowMillis = 5_000L,
+            ),
+        )
+    }
 }

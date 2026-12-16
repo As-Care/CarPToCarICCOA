@@ -6,7 +6,7 @@
 
 ## 下载与安装
 
-最新版本为 **1.2.48**（经实车验证可用）。
+最新版本为 **2.0.10**（经实车验证可用）。
 
 > **下载链接**：**[`CarPToCar+ICCOA.apk`](https://github.com/As-Care/CarPToCarICCOA/raw/release/CarPToCar+ICCOA.apk)**  
 > 历史版本与标签见 [GitHub Releases](https://github.com/As-Care/CarPToCarICCOA/releases)。
@@ -14,7 +14,7 @@
 | 项目 | 说明 |
 | --- | --- |
 | 应用包名 | `io.github.shaonialife.carptocar.carplus` |
-| 安装包名 | `CarPToCar+ICCOA.apk`（版本：`1.2.48`） |
+| 安装包名 | `CarPToCar+ICCOA.apk`（版本：`2.0.10`） |
 | 手机 | 内置系统 Car+ 且可向本应用授予 **Root** 的一加手机 |
 | Android 版本 | 应用最低要求 Android 12。单机 Car+ 已在 ColorOS 17 的一加手机上测试，其他系统和机型的兼容性待验证。 |
 | 接收端 | 支持无线 CarPlay 的车机，已在奥迪 MIB3 实车和 Mac 版 AllPlay 测试台验证链路。 |
