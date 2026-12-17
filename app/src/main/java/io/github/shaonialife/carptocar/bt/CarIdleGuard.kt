@@ -70,9 +70,8 @@ object CarIdleGuard {
                     }.getOrNull() ?: return
                     when (intent.action) {
                         BluetoothDevice.ACTION_ACL_CONNECTED -> {
-                            if (address.equals(selfProfileDisconnect?.address, ignoreCase = true)) {
-                                selfProfileDisconnect = null
-                            }
+                            // 保护窗内不要因为 HFP 短暂重连抖动清掉 selfProfileDisconnect，
+                            // 否则紧随其后的二次 ACL 断开既会误触发离车计时，也会打断 A2DP 自动补连。
                             if (address.equals(departure?.address, ignoreCase = true)) cancel(context)
                         }
                         BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
@@ -99,9 +98,7 @@ object CarIdleGuard {
                 nowMillis = now,
             )
         ) {
-            if (selfDrop.aclDisconnectedAt == 0L) {
-                selfProfileDisconnect = selfDrop.copy(aclDisconnectedAt = now)
-            }
+            selfProfileDisconnect = selfDrop.copy(aclDisconnectedAt = now)
             DebugFileLog.append(context, "IDLE: 忽略本应用主动释放普通蓝牙引起的链路断开（不触发离车计时）")
             return
         }

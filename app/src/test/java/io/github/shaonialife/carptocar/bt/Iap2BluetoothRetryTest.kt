@@ -185,6 +185,32 @@ class Iap2BluetoothRetryTest {
     }
 
     @Test
+    fun unconnectedAudioWakeIsThrottledAndBounded() {
+        assertTrue(shouldAttemptUnconnectedAudioWake(attemptsSoFar = 0, lastAttemptAtMillis = 0L, nowMillis = 1_000L))
+        assertFalse(
+            shouldAttemptUnconnectedAudioWake(
+                attemptsSoFar = 1,
+                lastAttemptAtMillis = 1_000L,
+                nowMillis = 1_000L + Iap2BluetoothClient.UNCONNECTED_AUDIO_WAKE_INTERVAL_MILLIS - 1L,
+            ),
+        )
+        assertTrue(
+            shouldAttemptUnconnectedAudioWake(
+                attemptsSoFar = 1,
+                lastAttemptAtMillis = 1_000L,
+                nowMillis = 1_000L + Iap2BluetoothClient.UNCONNECTED_AUDIO_WAKE_INTERVAL_MILLIS,
+            ),
+        )
+        assertFalse(
+            shouldAttemptUnconnectedAudioWake(
+                attemptsSoFar = Iap2BluetoothClient.UNCONNECTED_AUDIO_WAKE_MAX_ATTEMPTS,
+                lastAttemptAtMillis = 1_000L,
+                nowMillis = 100_000L,
+            ),
+        )
+    }
+
+    @Test
     fun reconnectCarCooldownIsOneSecondWhileManualStopRemainsFiveSeconds() {
         assertEquals(1_000L, BtSessionGate.RECONNECT_CAR_COOLDOWN_MILLIS)
         assertEquals(5_000L, BtSessionGate.REACTIVATE_COOLDOWN_MILLIS)

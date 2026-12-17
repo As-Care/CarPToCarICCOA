@@ -94,6 +94,10 @@ class Iap2BluetoothClient(
         /** 观测到 ACL 断开后额外留给车机栈清理状态的静默时间。 */
         private const val PROFILE_RECONNECT_ACL_SETTLE_MILLIS = 2_000L
 
+        /** 打开软件时目标车机普通蓝牙本来未连接：主动唤醒 A2DP 的上限次数与最小间隔。 */
+        internal const val UNCONNECTED_AUDIO_WAKE_MAX_ATTEMPTS = 2
+        internal const val UNCONNECTED_AUDIO_WAKE_INTERVAL_MILLIS = 30_000L
+
         /** 目标连不上多少轮后放开限制（16s/轮 → 约 32s 后回退，避免一个死目标堵死整轮）。 */
         private const val TARGET_FALLBACK_ROUNDS = 2
 
@@ -362,6 +366,9 @@ class Iap2BluetoothClient(
         var passiveFailRounds = 0
         /** 连续「没有有效会话」的轮数，用于 [RETRY_BACKOFF_MILLIS] 退避（连上即断也算）。 */
         var failStreak = 0
+        /** 本轮会话中「目标蓝牙原本未连接」时主动请求 A2DP 的计数与上次时间。 */
+        var unconnectedAudioWakeAttempts = 0
+        var lastUnconnectedAudioWakeAt = 0L
         connectLoop@ while (running && generation.get() == myGeneration) {
             // 手动断开后的拨号冷却与界面的重连倒计时使用同一截止时间。
             val cooldownLeft = BtSessionGate.manualStopCooldownLeft(targetProvider()?.address)
@@ -511,6 +518,36 @@ class Iap2BluetoothClient(
                     BtSessionGate.clearLinkLost()
                     break
                 } else {
+                    if (recoveryPeers == null && droppedProfiles.isEmpty() && canAttempt()) {
+                        val target = targetProvider()
+                        val nowWake = SystemClock.uptimeMillis()
+                        if (target != null &&
+                            TargetDevicePrefs.matches(target, device.address) &&
+                            shouldAttemptUnconnectedAudioWake(
+                                attemptsSoFar = unconnectedAudioWakeAttempts,
+                                lastAttemptAtMillis = lastUnconnectedAudioWakeAt,
+                                nowMillis = nowWake,
+                            )
+                        ) {
+                            unconnectedAudioWakeAttempts++
+                            lastUnconnectedAudioWakeAt = nowWake
+                            val wakeResult =
+                                BtProfiles.reconnect(
+                                    context = context,
+                                    device = device,
+                                    profileNames = listOf(BtProfiles.AUDIO_PROFILE_NAME),
+                                    canReconnect = canAttempt,
+                                )
+                            when {
+                                wakeResult.requested.isNotEmpty() ->
+                                    log(
+                                        "BT-C: 目标「$name」普通蓝牙未连接——已主动请求连接 ${wakeResult.requested.joinToString("/")}，等待车机回连",
+                                    )
+                                wakeResult.error != null ->
+                                    log("BT-C: 目标「$name」普通蓝牙未连接且主动连接失败（${wakeResult.error}）——继续等待车机回连")
+                            }
+                        }
+                    }
                     if (lastFailureWasSdpLookup) sdpLookupFailures++
                     val now = android.os.SystemClock.uptimeMillis()
                     if (now - lastFailureLogAt > FAILURE_LOG_THROTTLE_MILLIS) {
@@ -940,6 +977,16 @@ internal fun awaitProfileReconnectWindow(
     }
     return false
 }
+
+/** 目标车机普通蓝牙原本未连接时，判断是否应主动尝试一次 A2DP 连接唤醒车机（限次且节流）。 */
+internal fun shouldAttemptUnconnectedAudioWake(
+    attemptsSoFar: Int,
+    lastAttemptAtMillis: Long,
+    nowMillis: Long,
+): Boolean =
+    attemptsSoFar < Iap2BluetoothClient.UNCONNECTED_AUDIO_WAKE_MAX_ATTEMPTS &&
+        (lastAttemptAtMillis == 0L ||
+            nowMillis - lastAttemptAtMillis >= Iap2BluetoothClient.UNCONNECTED_AUDIO_WAKE_INTERVAL_MILLIS)
 
 /** 首次直连失败后，可先保留普通蓝牙再拨一次，再释放配置文件重试；若断开后仍未连上，可回调补连普通蓝牙。 */
 internal fun <Connection> connectWithProfileFallback(

@@ -2479,7 +2479,9 @@ class MainActivity : AppCompatActivity() {
         AppUiPresence.markResumed()
         lastFpsSampleAt = 0L
         actualSentFps = null
-        mainHandler.post(heroTick)
+        mainHandler.removeCallbacks(heroTick)
+        tickHero()
+        mainHandler.postDelayed(heroTick, 1_000L)
         // 从系统设置/别的界面回来：门禁提示与按钮状态重新对一次（地址可能已补填）
         refreshMacGate()
         updateKeepAliveStatus()
@@ -2493,9 +2495,10 @@ class MainActivity : AppCompatActivity() {
             showDisclaimer(requireAcceptance = true)
         }
         startCarPlusOnLaunch()
-        // 在本轮界面状态刷新后处理冷启动和待续接的连接请求。
+        // 同步处理冷启动和待续接的连接请求：锁屏下外部拉起界面会在同一帧走 onResume→onPause，
+        // 异步 post 会在执行前被 onPause 移除，导致锁屏期间始终不发起连接。
         mainHandler.removeCallbacks(autoConnectCheck)
-        mainHandler.post(autoConnectCheck)
+        maybeAutoConnect()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

@@ -32,6 +32,8 @@ import java.util.concurrent.atomic.AtomicReference
 object BtProfiles {
     private const val TAG = "BT-PROFILE"
 
+    internal const val AUDIO_PROFILE_NAME = "音频(A2DP)"
+
     /** 主动重连普通蓝牙的结果（用于日志准确反馈是否被系统权限拦截）。 */
     data class ReconnectResult(
         val requested: List<String>,
@@ -50,7 +52,7 @@ object BtProfiles {
     private fun profileName(profile: Int): String =
         when (profile) {
             BluetoothProfile.HEADSET -> "通话(HFP)"
-            BluetoothProfile.A2DP -> "音频(A2DP)"
+            BluetoothProfile.A2DP -> AUDIO_PROFILE_NAME
             BluetoothProfile.LE_AUDIO -> "低功耗音频(LE)"
             else -> "profile#$profile"
         }
@@ -150,6 +152,18 @@ object BtProfiles {
                 requested += name
             } else if (error != null) {
                 lastError = error
+            }
+        }
+        if (requested.isEmpty() && AUDIO_PROFILE_NAME !in profileNames && canReconnect()) {
+            val a2dp = proxy(context, BluetoothProfile.A2DP)
+            if (a2dp != null && canReconnect()) {
+                val (ok, error) = connectProfile(a2dp, device)
+                if (ok) {
+                    requested += AUDIO_PROFILE_NAME
+                    lastError = null
+                } else if (error != null && lastError == null) {
+                    lastError = error
+                }
             }
         }
         if (requested.isEmpty() && canReconnect()) {
